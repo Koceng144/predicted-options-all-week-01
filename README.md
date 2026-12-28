@@ -40,16 +40,24 @@ MPPM(gamma=10) punishes variance, so this bot trades small and steady:
   ≥1 US fill (NYSE grid) depends on that feed staying live in-session.
 - Risk rails: daily hard stop −1% equity → flatten & halt the bucket
   (race session in-hours, UTC date off-hours so Deribit 24/7 stays
-  protected); trailing profit lock (peak +2% → flatten if back to
-  +1%); stop opening below $99,700. US positions flattened before
+  protected); **tiered profit lock** — intraday peak +0.4%/+0.8%/
+  +1.5%/+2.5% locks a floor of +0.2%/+0.5%/+1.0%/+1.8% (flatten +
+  halt on give-back to the floor, so a green split is never
+  surrendered to red) and de-risks Deribit premium ×0.75/×0.5/×0.35
+  as tiers arm; stop opening below $99,700. US positions flattened before
   15:45 ET every session — never carried overnight or over the
   Dec 31 → Jan 4 gap. No new US entries in the first 15 / last 30
   minutes; 30-min minimum hold, 60-min cooldown after exits.
 - Reconciliation each cycle (default poll 90s): entry cost basis from
   `/v1/positions`, total fills from signed window gates, US fills and
   pending→filled transitions from `GET /v1/orders`.
-- Target ~12 fills spread over the five NYSE sessions, including at
-  least one US listed option fill so the window signs on the NYSE grid.
+- **Fill pacing** toward 14 fills (gate ≥10, buffer for pending/
+  rejected) across the five NYSE sessions, including at least one US
+  listed option fill so the window signs on the NYSE grid. Behind
+  pace the bot trades *smaller* (×0.5, ×0.35 when critical), cools
+  down faster and prefers the cheapest gate-passing contract — cost/
+  signal/delta gates are never relaxed to chase fills. Ahead of pace
+  it demands 4× edge and cools down 90 min instead of churning.
 - Every race order tagged `mf1.<commit8>.<n>`; the counter is persisted
   atomically before a tag is handed out (dry-run peeks, never consumes).
   JSONL telemetry logs spread/fees/PnL and an estimated MPPM(10).

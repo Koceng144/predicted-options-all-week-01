@@ -32,8 +32,10 @@ Strategy (MPPM gamma=10 punishes variance, so small and steady beats big):
   reference prices no US candidate is generated, so >=1 US fill
   depends on that feed staying live during the session.
 - Risk rails: daily hard stop -1% equity -> flatten & halt the bucket;
-  trailing profit lock (peak +2% -> flatten if back to +1%); stop
-  opening below $99,700 equity; TP +30%, cut -20%. Off-hours (Deribit
+  tiered profit lock (peak +0.4/+0.8/+1.5/+2.5% -> floor
+  +0.2/+0.5/+1.0/+1.8%, flatten on give-back, Deribit premium
+  de-risked x0.75/x0.5/x0.35 as tiers arm); stop opening below
+  $99,700 equity; TP +30%, cut -20%. Off-hours (Deribit
   24/7) the bucket falls back to the UTC date, so rails still run.
 - Timing: no new US entries in the first 15 min or last 30 min of a
   race NYSE session; US positions flattened before 15:45 ET EVERY
@@ -45,8 +47,11 @@ Strategy (MPPM gamma=10 punishes variance, so small and steady beats big):
   (cost_basis/avg_cost, not premium estimates), fills from the signed
   window gates (window_fills) and US fills / pending orders from
   GET /v1/orders, so accepted -> filled transitions are never missed.
-- Target ~12 fills over the five NYSE sessions, at least one US listed
-  option fill (NYSE grid). Every race order tagged mf1.<commit8>.<n>,
+- Fill pacing toward 14 fills (gate >=10) over the five NYSE
+  sessions, at least one US listed option fill (NYSE grid). Behind
+  pace: smaller Deribit premium (x0.5, x0.35 critical), faster
+  cooldown, cheapest gate-passing contract; gates never relaxed.
+  Ahead of pace: 4x edge required, 90-min cooldown, no churn. Every race order tagged mf1.<commit8>.<n>,
   counter persisted atomically before the tag is handed out; dry-run
   peeks without consuming a tag.
 - Telemetry: append-only JSONL (BOT_TELEMETRY, default telemetry.jsonl)
@@ -60,6 +65,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import os
 import re
@@ -73,14 +79,15 @@ from pathlib import Path
 
 from rails import (Config, DayRisk, Quote, TagCounter, Telemetry, bs_price_delta,
                    cost_gate, count_order_fills, delta_in_band,
-                   expected_edge_usd, filter_deribit_instruments, is_us_occ_symbol,
-                   mppm, position_cost_basis_usd, position_size_usd, risk_day_key,
+                   expected_edge_usd, fill_pacing, filter_deribit_instruments,
+                   is_us_occ_symbol, mppm, position_cost_basis_usd,
+                   position_size_usd, risk_day_key, sessions_elapsed,
                    trend_signal, us_entry_window, us_eod_flatten_due)
 
 API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
 DERIBIT = "https://www.deribit.com/api/v2/public"
 UA = "harbor-steady-options/3.0"
-TARGET_FILLS = 12
+TARGET_FILLS = 14  # pacing target (gate >=10, buffer for pending/rejected)
 EQUITY_FLOOR = 99_700.0
 RACE_END = datetime(2027, 1, 4, 21, 30, tzinfo=timezone.utc)
 FLATTEN_AT = datetime(2027, 1, 4, 20, 30, tzinfo=timezone.utc)
@@ -174,7 +181,8 @@ def tp_cut_exit(pnl_frac: float, cfg: Config) -> tuple[str | None, bool]:
 class Bot:
     def __init__(self, live: bool) -> None:
         self.live = live
-        self.cfg = load_config()
+        self.base_cfg = load_config()
+        self.cfg = self.base_cfg
         self.key = os.environ.get("CT_API_KEY", "").strip()
         self.commit8 = os.environ.get("RACE_COMMIT8", "").strip().lower() or "dryrun00"
         if live:
@@ -529,6 +537,21 @@ class Bot:
         self._save_state()
         if rail == "flatten":
             print(f"risk rail: {day.halt_reason}; flatten & halt bucket {key}")
+        pacing = fill_pacing(self.base_cfg, self.state["fills"],
+                             sessions_elapsed(now))
+        # Ahead of pace demands exceptional edge; never below base gate.
+        self.cfg = replace(self.base_cfg, min_edge_multiple=pacing.edge_multiple)
+        print(f"pacing={pacing.status} expected={pacing.expected_fills:.1f} "
+              f"deficit={pacing.deficit:+.1f} size_scale={pacing.size_scale} "
+              f"lock_tier={day.lock_tier(self.base_cfg)} "
+              f"lock_size_scale={day.size_scale(self.base_cfg)}")
+        self.telemetry.log("pacing", status=pacing.status,
+                           expected_fills=round(pacing.expected_fills, 2),
+                           deficit=round(pacing.deficit, 2),
+                           size_scale=pacing.size_scale,
+                           cooldown_min=pacing.cooldown_min,
+                           edge_multiple=pacing.edge_multiple,
+                           lock_tier=day.lock_tier(self.base_cfg))
 
         # Exits first: hard rails, flatten, TP/cut (min-hold respected
         # unless a hard rail, race-end flatten, or cut-loss applies).
@@ -581,13 +604,18 @@ class Bot:
             return
         if self.state.get("last_exit_at"):
             since = now - datetime.fromisoformat(self.state["last_exit_at"])
-            if since < timedelta(minutes=self.cfg.cooldown_min):
+            if since < timedelta(minutes=pacing.cooldown_min):
                 print(f"cooldown after exit ({since}); no churn")
                 return
         budget = position_size_usd(self.cfg, equity, premium_at_risk)
         if budget <= 0:
             print("concurrent premium budget full")
             return
+        # Pacing + profit-lock de-risk shrink Deribit premium (smaller
+        # when behind: the fill serves the gate, not PnL variance).
+        # US keeps full budget: one ATM/ITM contract is ~$1,400 and a
+        # scaled budget would block the >=1 US fill / NYSE grid.
+        deribit_budget = budget * pacing.size_scale * day.size_scale(self.base_cfg)
         if self.state["fills"] >= TARGET_FILLS:
             print("target fills reached; hold/flatten only")
             return
@@ -613,10 +641,14 @@ class Bot:
                                              reference_fresh=ref_fresh)
         else:
             print(f"US entries closed: {us_why}")
-        candidates += self.deribit_candidates(now.date(), budget)
+        candidates += self.deribit_candidates(now.date(), deribit_budget)
         # Prefer a verified US fill until the NYSE-grid requirement is met.
         if self.state.get("us_fills", 0) == 0:
             candidates.sort(key=lambda c: (c["venue"] != "us", not c.get("quote_verified", True)))
+        elif pacing.prefer_cheap:
+            # Behind/critical: cheapest gate-passing contract first.
+            # Gates are unchanged; only selection among passers changes.
+            candidates.sort(key=lambda c: c.get("premium_est", 1e18))
         # An unverified US candidate must not block Deribit: skip it and
         # fall through to the next eligible candidate.
         candidates, skipped_us = filter_unverified_us(

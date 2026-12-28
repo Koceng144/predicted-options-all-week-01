@@ -8,9 +8,10 @@ from pathlib import Path
 from bot import filter_unverified_us, tp_cut_exit
 from rails import (Config, DayRisk, Quote, TagCounter, bs_price_delta,
                    cost_gate, count_order_fills, delta_in_band,
-                   estimate_fee_usd, expected_edge_usd,
+                   estimate_fee_usd, expected_edge_usd, fill_pacing,
                    filter_deribit_instruments, is_us_occ_symbol, mppm,
-                   position_cost_basis_usd, position_size_usd, risk_day_key,
+                   position_cost_basis_usd, position_size_usd,
+                   profit_lock_floor, risk_day_key, sessions_elapsed,
                    trend_signal, us_entry_window, us_eod_flatten_due)
 
 CFG = Config()
@@ -112,15 +113,17 @@ class RiskRails(unittest.TestCase):
         self.assertEqual(day.update(CFG, 100_500), "flatten")  # stays halted
 
     def test_profit_lock(self):
+        # Tiered: peak +2.5% -> tier 4 floor +1.8% (old flat lock was
+        # +2% trigger / +1% floor, giving back half a big green day).
         day = DayRisk(date(2026, 12, 28), 100_000)
-        self.assertIsNone(day.update(CFG, 102_500))  # +2.5% arms lock
-        self.assertIsNone(day.update(CFG, 101_500))  # +1.5% still above floor
-        self.assertEqual(day.update(CFG, 101_000), "flatten")  # back to +1%
+        self.assertIsNone(day.update(CFG, 102_500))
+        self.assertIsNone(day.update(CFG, 101_900))  # above +1.8% floor
+        self.assertEqual(day.update(CFG, 101_800), "flatten")
 
-    def test_no_lock_below_trigger(self):
+    def test_no_lock_below_first_tier(self):
         day = DayRisk(date(2026, 12, 28), 100_000)
-        self.assertIsNone(day.update(CFG, 101_500))
-        self.assertIsNone(day.update(CFG, 100_500))  # never armed
+        self.assertIsNone(day.update(CFG, 100_300))  # +0.3% < +0.4% tier 1
+        self.assertIsNone(day.update(CFG, 100_100))  # never armed
 
 
 class Timing(unittest.TestCase):
@@ -382,3 +385,92 @@ class CutLossBypassesMinHold(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TieredProfitLock(unittest.TestCase):
+    def test_tier_floors(self):
+        self.assertEqual(profit_lock_floor(CFG, 0.003), (0, None))
+        self.assertEqual(profit_lock_floor(CFG, 0.004), (1, 0.002))
+        self.assertEqual(profit_lock_floor(CFG, 0.008), (2, 0.005))
+        self.assertEqual(profit_lock_floor(CFG, 0.015), (3, 0.010))
+        self.assertEqual(profit_lock_floor(CFG, 0.025), (4, 0.018))
+        self.assertEqual(profit_lock_floor(CFG, 0.09), (4, 0.018))
+
+    def test_floor_monotonic_and_locks_at_least_half_early(self):
+        floors = [profit_lock_floor(CFG, p / 1000)[1] or 0 for p in range(0, 40)]
+        self.assertEqual(floors, sorted(floors))
+        # Tier 1 locks half the peak (reference design locked a quarter).
+        tier, floor = profit_lock_floor(CFG, 0.004)
+        self.assertGreaterEqual(floor, 0.004 / 2)
+
+    def test_first_tier_flattens_on_giveback_to_floor(self):
+        day = DayRisk(date(2026, 12, 28), 100_000)
+        self.assertIsNone(day.update(CFG, 100_450))   # +0.45% arms tier 1
+        self.assertIsNone(day.update(CFG, 100_250))   # above +0.20% floor
+        self.assertEqual(day.update(CFG, 100_200), "flatten")
+        self.assertIn("tier 1", day.halt_reason)
+
+    def test_green_day_never_surrendered_to_red(self):
+        for peak in (100_400, 100_800, 101_500, 102_500):
+            day = DayRisk(date(2026, 12, 28), 100_000)
+            day.update(CFG, peak)
+            self.assertEqual(day.update(CFG, 100_000), "flatten")
+
+    def test_lock_tier_derisks_size(self):
+        day = DayRisk(date(2026, 12, 28), 100_000)
+        self.assertEqual(day.size_scale(CFG), 1.0)
+        day.update(CFG, 100_500)
+        self.assertEqual((day.lock_tier(CFG), day.size_scale(CFG)), (1, 0.75))
+        day.update(CFG, 101_000)
+        self.assertEqual((day.lock_tier(CFG), day.size_scale(CFG)), (2, 0.5))
+        day.update(CFG, 102_000)
+        self.assertEqual((day.lock_tier(CFG), day.size_scale(CFG)), (3, 0.35))
+
+
+class FillPacing(unittest.TestCase):
+    def test_on_pace_normal_size(self):
+        p = fill_pacing(CFG, fills=3, elapsed_sessions=1.0)  # expected 2.8
+        self.assertEqual(p.status, "on_pace")
+        self.assertEqual((p.size_scale, p.cooldown_min), (1.0, 60))
+
+    def test_behind_trades_smaller_not_worse(self):
+        p = fill_pacing(CFG, fills=2, elapsed_sessions=2.0)  # expected 5.6
+        self.assertEqual(p.status, "critical")  # deficit 3.6
+        p = fill_pacing(CFG, fills=4, elapsed_sessions=2.0)  # deficit 1.6
+        self.assertEqual(p.status, "behind")
+        self.assertEqual(p.size_scale, 0.5)
+        self.assertTrue(p.prefer_cheap)
+        # Gates never relax, at any urgency.
+        for fills, elapsed in [(0, 4.0), (2, 2.0), (4, 2.0), (0, 5.0)]:
+            self.assertGreaterEqual(
+                fill_pacing(CFG, fills, elapsed).edge_multiple,
+                CFG.min_edge_multiple)
+
+    def test_critical_last_session_below_gate(self):
+        p = fill_pacing(CFG, fills=8, elapsed_sessions=4.0)  # weekend
+        self.assertEqual(p.status, "critical")
+        self.assertEqual((p.size_scale, p.cooldown_min), (0.35, 15))
+        # At/above gate in last session is not critical.
+        self.assertNotEqual(fill_pacing(CFG, 11, 4.0).status, "critical")
+
+    def test_ahead_demands_exceptional_edge(self):
+        p = fill_pacing(CFG, fills=8, elapsed_sessions=1.0)  # expected 2.8
+        self.assertEqual(p.status, "ahead")
+        self.assertEqual(p.edge_multiple, 4.0)
+        self.assertEqual(p.cooldown_min, 90)
+
+    def test_done_at_target(self):
+        p = fill_pacing(CFG, fills=14, elapsed_sessions=3.0)
+        self.assertEqual(p.status, "done")
+        self.assertEqual(p.size_scale, 0.0)
+
+    def test_sessions_elapsed(self):
+        # Before race, mid first session (12:45 ET), weekend, after end.
+        self.assertEqual(sessions_elapsed(
+            datetime(2026, 12, 27, 16, 0, tzinfo=timezone.utc)), 0.0)
+        mid = sessions_elapsed(datetime(2026, 12, 28, 17, 45, tzinfo=timezone.utc))
+        self.assertTrue(0.4 < mid < 0.6)
+        self.assertEqual(sessions_elapsed(
+            datetime(2027, 1, 2, 16, 0, tzinfo=timezone.utc)), 4.0)
+        self.assertEqual(sessions_elapsed(
+            datetime(2027, 1, 5, 16, 0, tzinfo=timezone.utc)), 5.0)

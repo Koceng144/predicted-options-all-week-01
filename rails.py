@@ -44,8 +44,20 @@ class Config:
     per_trade_cap_usd: float = 1500.0    # 1.5% equity, see docstring
     max_concurrent_usd: float = 4000.0
     daily_hard_stop_frac: float = -0.01  # -1% equity -> flatten & halt
-    profit_lock_trigger_frac: float = 0.02   # intraday +2% arms the lock
-    profit_lock_floor_frac: float = 0.01     # give back to +1% -> flatten
+    # Tiered profit lock (peak_frac, floor_frac), ascending. Designed
+    # for options premium swings under MPPM(10): a single TP (+30% on
+    # $1,500) is +0.45% equity, so the first tier arms at +0.40% but
+    # locks HALF of it (+0.20% floor) instead of giving back 3/4, and
+    # higher tiers trail tighter in relative terms as the green split
+    # grows (give-back budget 0.20/0.30/0.50/0.70%). A green split
+    # surrendered to red is punished far more by gamma=10 than a
+    # bigger green split is rewarded.
+    profit_lock_tiers: tuple = ((0.004, 0.002), (0.008, 0.005),
+                                (0.015, 0.010), (0.025, 0.018))
+    # Fill pacing: gate is >=10 fills; pace toward 14 (buffer for
+    # pending/rejected orders) across the 5 NYSE sessions.
+    pacing_gate_fills: int = 10
+    pacing_target_fills: int = 14
     open_avoid_min: int = 15             # skip first 15 min of NYSE open
     close_avoid_min: int = 30            # no new US entries in last 30 min
     min_hold_min: int = 30
@@ -153,6 +165,21 @@ def position_size_usd(cfg: Config, equity: float, concurrent_usd: float) -> floa
     return max(0.0, min(cfg.per_trade_cap_usd, cfg.max_concurrent_usd - concurrent_usd))
 
 
+def profit_lock_floor(cfg: Config, peak_frac: float) -> tuple[int, float | None]:
+    """(tier, floor_frac) for an intraday peak. Tier 0 = not armed.
+    Floor is monotonic in peak: a higher peak never locks less."""
+    tier, floor = 0, None
+    for i, (trigger, tier_floor) in enumerate(cfg.profit_lock_tiers, start=1):
+        if peak_frac >= trigger - 1e-6:
+            tier, floor = i, tier_floor
+    return tier, floor
+
+
+# De-risk sizing once a profit-lock tier is armed: protect the green
+# split with smaller premium while still allowing pacing fills.
+LOCK_TIER_SIZE_SCALE = (1.0, 0.75, 0.5, 0.35, 0.35)
+
+
 @dataclass
 class DayRisk:
     """Per-bucket risk state. In a race NYSE session the bucket is that
@@ -171,6 +198,18 @@ class DayRisk:
         if not self.peak_equity:
             self.peak_equity = self.start_equity
 
+    @property
+    def peak_frac(self) -> float:
+        return self.peak_equity / self.start_equity - 1.0 if self.start_equity else 0.0
+
+    def lock_tier(self, cfg: Config) -> int:
+        return profit_lock_floor(cfg, self.peak_frac)[0]
+
+    def size_scale(self, cfg: Config) -> float:
+        """Premium size multiplier from the armed profit-lock tier."""
+        return LOCK_TIER_SIZE_SCALE[min(self.lock_tier(cfg),
+                                        len(LOCK_TIER_SIZE_SCALE) - 1)]
+
     def update(self, cfg: Config, equity: float) -> str | None:
         """Return 'flatten' when a hard rail trips, else None."""
         self.peak_equity = max(self.peak_equity, equity)
@@ -180,10 +219,12 @@ class DayRisk:
         if pnl_frac <= cfg.daily_hard_stop_frac:
             self.halted, self.halt_reason = True, f"daily hard stop {pnl_frac:.2%}"
             return "flatten"
-        peak_frac = self.peak_equity / self.start_equity - 1.0
-        if peak_frac >= cfg.profit_lock_trigger_frac and pnl_frac <= cfg.profit_lock_floor_frac + 1e-9:
+        tier, floor = profit_lock_floor(cfg, self.peak_frac)
+        if floor is not None and pnl_frac <= floor + 1e-6:
             self.halted = True
-            self.halt_reason = f"profit lock: peak {peak_frac:.2%} -> {pnl_frac:.2%}"
+            self.halt_reason = (f"profit lock tier {tier}: peak "
+                                f"{self.peak_frac:.2%} -> {pnl_frac:.2%} "
+                                f"(floor {floor:.2%})")
             return "flatten"
         return None
 
@@ -214,6 +255,67 @@ def us_entry_window(cfg: Config, now: datetime) -> tuple[bool, str]:
 def current_session(now: datetime) -> date | None:
     d = now.astimezone(NY).date()
     return d if d in NYSE_SESSIONS else None
+
+
+def sessions_elapsed(now: datetime) -> float:
+    """Race sessions elapsed as a float in [0, 5]: whole sessions
+    before today (NY date) plus the intraday fraction of today's
+    session. Weekend/off-hours after Thu Dec 31 reads 4.0, so pacing
+    correctly treats the weekend as the last chance to catch up on
+    Deribit before the final Jan 4 session."""
+    now_ny = now.astimezone(NY)
+    elapsed = 0.0
+    for day in NYSE_SESSIONS:
+        if now_ny.date() > day:
+            elapsed += 1.0
+        elif now_ny.date() == day:
+            open_, close = session_bounds(day)
+            frac = (now_ny - open_) / (close - open_)
+            elapsed += min(1.0, max(0.0, frac))
+    return elapsed
+
+
+@dataclass(frozen=True)
+class FillPacing:
+    status: str            # done | ahead | on_pace | behind | critical
+    expected_fills: float  # linear pace toward target
+    deficit: float         # expected - actual (positive = behind)
+    size_scale: float      # premium multiplier (smaller when behind)
+    cooldown_min: int      # post-exit cooldown under this pace
+    edge_multiple: float   # required edge / round-trip cost
+    prefer_cheap: bool     # pick cheapest gate-passing candidate
+
+
+def fill_pacing(cfg: Config, fills: int, elapsed_sessions: float,
+                total_sessions: int = len(NYSE_SESSIONS)) -> FillPacing:
+    """Pace fills toward pacing_target_fills across the sessions so
+    the >=10 gate is met with buffer, WITHOUT ever forcing a bad
+    trade: cost/signal/delta gates are never relaxed at any urgency
+    (edge_multiple never drops below cfg.min_edge_multiple). Behind
+    pace instead trades SMALLER (a pacing fill's job is the gate, not
+    PnL variance), cools down faster, and prefers the cheapest
+    gate-passing contract. Ahead of pace it does the opposite —
+    demands exceptional edge and cools down longer — because extra
+    churn only adds variance MPPM(10) punishes."""
+    target, gate = cfg.pacing_target_fills, cfg.pacing_gate_fills
+    elapsed = min(max(elapsed_sessions, 0.0), float(total_sessions))
+    expected = target * elapsed / total_sessions
+    deficit = expected - fills
+    remaining = total_sessions - elapsed
+    if fills >= target:
+        return FillPacing("done", expected, deficit, 0.0, cfg.cooldown_min,
+                          cfg.min_edge_multiple, False)
+    if deficit >= 3.0 or (remaining <= 1.0 and fills < gate):
+        return FillPacing("critical", expected, deficit, 0.35, 15,
+                          cfg.min_edge_multiple, True)
+    if deficit >= 1.5:
+        return FillPacing("behind", expected, deficit, 0.5, 30,
+                          cfg.min_edge_multiple, True)
+    if deficit <= -3.0:
+        return FillPacing("ahead", expected, deficit, 0.75, 90,
+                          max(cfg.min_edge_multiple, 4.0), False)
+    return FillPacing("on_pace", expected, deficit, 1.0, cfg.cooldown_min,
+                      cfg.min_edge_multiple, False)
 
 
 def risk_day_key(now: datetime) -> tuple[str, bool]:
