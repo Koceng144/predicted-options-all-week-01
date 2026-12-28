@@ -16,17 +16,26 @@ MPPM(gamma=10) punishes variance, so this bot trades small and steady:
 
 - Defined-risk only: long-premium single legs; max loss is the premium paid.
   Options only — no stock, crypto, forex or prediction fills.
-- Total premium at risk ≤ $500 of $100,000 paper equity; $100–150 per trade,
-  hard cap $160.
-- Liquid underlyings: SPY/QQQ US listed options in the regular NYSE session
-  plus Deribit BTC_USDC/ETH_USDC options at minimum size, 24/7.
-- Expiry ≥ 7 days (no theta cliff); Deribit spread ≤ 5% of mid checked
-  against Deribit's public ticker before any order.
-- Take profit +40%, cut loss −40%, daily loss stop −$200, stop opening new
-  trades below $99,700 equity, flatten before the Jan 4 close.
-- Target ~12 fills spread over the five NYSE sessions, including at least
-  one US listed option fill so the window signs on the NYSE grid.
-- Every race order tagged `mf1.<commit8>.<n>`.
+- Total premium at risk ≤ $500 of $100,000 paper equity; $150 per trade
+  by default (configurable, with a warning above the conservative caps —
+  3–8% of equity per trade would breach the daily hard stop on one cut).
+- Cost gate (`rails.py`, unit-tested): spread >5% of mid rejected (≤3%
+  preferred), stale quotes rejected, fee-dominated cheap premiums
+  rejected, expected edge ≥2.5× round-trip spread + fees.
+- Contract selection: |delta| 0.55–0.80 ATM/ITM, expiry ≥7 days (no
+  0DTE), SPY/QQQ + liquid mega-caps and Deribit BTC_USDC/ETH_USDC.
+  US premium/delta bounded via Black-Scholes (venue serves no quotes);
+  live US entries need a real quote or explicit `ALLOW_UNQUOTED_US=1`.
+- Risk rails: daily hard stop −1% equity → flatten & halt the session;
+  trailing profit lock (peak +2% → flatten if back to +1%); take profit
+  +40%, cut loss −40%, stop opening below $99,700, flatten before the
+  Jan 4 close. No new US entries in the first 15 / last 30 minutes of a
+  session; 30-min minimum hold, 60-min cooldown after exits.
+- Target ~12 fills spread over the five NYSE sessions, including at
+  least one US listed option fill so the window signs on the NYSE grid.
+- Every race order tagged `mf1.<commit8>.<n>`; the counter is persisted
+  atomically before a tag is handed out (dry-run peeks, never consumes).
+  JSONL telemetry logs spread/fees/PnL and an estimated MPPM(10).
 
 ## Run
 
