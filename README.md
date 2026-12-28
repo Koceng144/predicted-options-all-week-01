@@ -16,21 +16,38 @@ MPPM(gamma=10) punishes variance, so this bot trades small and steady:
 
 - Defined-risk only: long-premium single legs; max loss is the premium paid.
   Options only — no stock, crypto, forex or prediction fills.
-- Total premium at risk ≤ $500 of $100,000 paper equity; $150 per trade
-  by default (configurable, with a warning above the conservative caps —
-  3–8% of equity per trade would breach the daily hard stop on one cut).
+- Total premium at risk ≤ $4,000 of $100,000 paper equity; $1,500 per
+  trade (1.5%) by default. The original $150 cap could not buy one
+  realistic SPY/QQQ ATM/ITM contract (100× multiplier, DTE≥7), risking
+  zero US fills and the wrong scoring grid; take profit +30% / cut
+  −20% keeps one cut ≈ −0.3% equity, inside the −1% daily hard stop.
 - Cost gate (`rails.py`, unit-tested): spread >5% of mid rejected (≤3%
   preferred), stale quotes rejected, fee-dominated cheap premiums
   rejected, expected edge ≥2.5× round-trip spread + fees.
-- Contract selection: |delta| 0.55–0.80 ATM/ITM, expiry ≥7 days (no
-  0DTE), SPY/QQQ + liquid mega-caps and Deribit BTC_USDC/ETH_USDC.
-  US premium/delta bounded via Black-Scholes (venue serves no quotes);
-  live US entries need a real quote or explicit `ALLOW_UNQUOTED_US=1`.
-- Risk rails: daily hard stop −1% equity → flatten & halt the session;
-  trailing profit lock (peak +2% → flatten if back to +1%); take profit
-  +40%, cut loss −40%, stop opening below $99,700, flatten before the
-  Jan 4 close. No new US entries in the first 15 / last 30 minutes of a
-  session; 30-min minimum hold, 60-min cooldown after exits.
+- Contract selection: |delta| 0.55–0.80 ATM/ITM, 7≤DTE≤35 (no 0DTE),
+  SPY/QQQ + liquid mega-caps and Deribit BTC_USDC/ETH_USDC via live
+  `get_instruments` discovery. Direction from public Deribit perpetual
+  candles (EMA 12/26 + 6h momentum): calls only bullish, puts only
+  bearish, chop = no trade. Expected edge = haircut |delta| ×
+  realized-vol expected move, capped at the take-profit target.
+- US quotes: predicted.gg serves no market data ("bring your own
+  quotes"), so US premium/delta are bounded via Black-Scholes from
+  operator-supplied `REFERENCE_PRICES`. Keep them fresh:
+  `REFERENCE_PRICES_TS=<epoch>` must be ≤120s old
+  (`REFERENCE_MAX_AGE_S`) and `US_QUOTES_JSON` quotes ≤60s old for a
+  verified US fill; otherwise live US entries are blocked unless
+  `ALLOW_UNQUOTED_US=1` is set explicitly (logged unverified). The
+  ≥1 US fill (NYSE grid) depends on that feed staying live in-session.
+- Risk rails: daily hard stop −1% equity → flatten & halt the bucket
+  (race session in-hours, UTC date off-hours so Deribit 24/7 stays
+  protected); trailing profit lock (peak +2% → flatten if back to
+  +1%); stop opening below $99,700. US positions flattened before
+  15:45 ET every session — never carried overnight or over the
+  Dec 31 → Jan 4 gap. No new US entries in the first 15 / last 30
+  minutes; 30-min minimum hold, 60-min cooldown after exits.
+- Reconciliation each cycle (default poll 90s): entry cost basis from
+  `/v1/positions`, total fills from signed window gates, US fills and
+  pending→filled transitions from `GET /v1/orders`.
 - Target ~12 fills spread over the five NYSE sessions, including at
   least one US listed option fill so the window signs on the NYSE grid.
 - Every race order tagged `mf1.<commit8>.<n>`; the counter is persisted

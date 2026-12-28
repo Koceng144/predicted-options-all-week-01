@@ -6,8 +6,11 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from rails import (Config, DayRisk, Quote, TagCounter, bs_price_delta,
-                   cost_gate, delta_in_band, estimate_fee_usd, mppm,
-                   position_size_usd, us_entry_window)
+                   cost_gate, count_order_fills, delta_in_band,
+                   estimate_fee_usd, expected_edge_usd,
+                   filter_deribit_instruments, is_us_occ_symbol, mppm,
+                   position_cost_basis_usd, position_size_usd, risk_day_key,
+                   trend_signal, us_entry_window, us_eod_flatten_due)
 
 CFG = Config()
 NOW = 1_800_000_000.0
@@ -79,17 +82,26 @@ class DeltaAndPricing(unittest.TestCase):
         _, delta = bs_price_delta(600, 615, 14, 0.18, "P")
         self.assertTrue(delta_in_band(CFG, delta))
 
-    def test_spy_atm_premium_exceeds_conservative_cap(self):
-        # Why the old bot was unsafe: 1 SPY ATM contract ~14d is >> $150.
+    def test_spy_atm_premium_fits_new_cap_not_old(self):
+        # Old $150 cap could not buy 1 SPY ATM contract (US-fill blocker);
+        # new $1,500 cap can.
         price, _ = bs_price_delta(600, 600, 14, 0.18, "C")
-        self.assertGreater(price * 100, CFG.per_trade_cap_usd)
+        self.assertGreater(price * 100, 150.0)
+        self.assertLessEqual(price * 100, CFG.per_trade_cap_usd)
 
 
 class RiskRails(unittest.TestCase):
     def test_sizing_caps(self):
-        self.assertEqual(position_size_usd(CFG, 100_000, 0), 150.0)
-        self.assertEqual(position_size_usd(CFG, 100_000, 450), 50.0)
-        self.assertEqual(position_size_usd(CFG, 100_000, 600), 0.0)
+        self.assertEqual(CFG.per_trade_cap_usd, 1500.0)
+        self.assertEqual(CFG.max_concurrent_usd, 4000.0)
+        self.assertEqual(CFG.take_profit_frac, 0.30)
+        self.assertEqual(CFG.cut_loss_frac, -0.20)
+        # One cut at full size = -0.3% equity, inside -1% daily stop.
+        self.assertAlmostEqual(
+            CFG.per_trade_cap_usd * abs(CFG.cut_loss_frac) / 100_000, 0.003)
+        self.assertEqual(position_size_usd(CFG, 100_000, 0), 1500.0)
+        self.assertEqual(position_size_usd(CFG, 100_000, 3500), 500.0)
+        self.assertEqual(position_size_usd(CFG, 100_000, 4500), 0.0)
 
     def test_daily_hard_stop_flattens_and_halts(self):
         day = DayRisk(date(2026, 12, 28), 100_000)
@@ -159,6 +171,135 @@ class Mppm(unittest.TestCase):
 
     def test_loss_is_negative(self):
         self.assertLess(mppm([-0.01] * 5), 0)
+
+    def test_log_return_formula_exact(self):
+        import math
+        rets = [0.01, -0.005, 0.002, 0.0, 0.003]
+        vals = [(1 + r) ** (1 - 10) for r in rets]
+        expected = (252 / (1 - 10)) * math.log(sum(vals) / len(vals))
+        self.assertAlmostEqual(mppm(rets), expected)
+        # Log form, not the old (mean)**(252/(1-gamma)) - 1 form.
+        old = (sum(vals) / len(vals)) ** (252 / (1 - 10)) - 1
+        self.assertNotAlmostEqual(mppm(rets), old, places=3)
+
+
+class SignalAndEdge(unittest.TestCase):
+    def test_bullish_bearish_chop(self):
+        up = [100 * (1.002 ** i) for i in range(60)]
+        down = [100 * (0.998 ** i) for i in range(60)]
+        flat = [100.0] * 60
+        self.assertEqual(trend_signal(up).direction, "bullish")
+        self.assertEqual(trend_signal(down).direction, "bearish")
+        self.assertEqual(trend_signal(flat).direction, "chop")
+        self.assertEqual(trend_signal(up[:10]).direction, "chop")
+
+    def test_expected_move_from_realized_vol(self):
+        noisy = [100 * (1.01 if i % 2 else 0.99) for i in range(60)]
+        sig = trend_signal(noisy)
+        self.assertGreater(sig.realized_vol_per_bar, 0.005)
+        self.assertGreater(sig.expected_move_frac, sig.realized_vol_per_bar)
+
+    def test_edge_real_cost_calculation(self):
+        base = dict(spot=50_000, qty=0.5, multiplier=1.0,
+                    premium_usd=1500, take_profit_frac=0.30)
+        e = expected_edge_usd(delta=0.65, expected_move_frac=0.02, **base)
+        # delta value .65*.02*50000*.5=325, TP cap 450, haircut .35
+        self.assertAlmostEqual(e, 325 * 0.35)
+        # Scales with delta and move; zero move / no delta = zero edge.
+        self.assertLess(expected_edge_usd(delta=0.3, expected_move_frac=0.02, **base), e)
+        self.assertEqual(expected_edge_usd(delta=0.65, expected_move_frac=0.0, **base), 0.0)
+        self.assertEqual(expected_edge_usd(delta=None, expected_move_frac=0.02, **base), 0.0)
+        # Capped at TP target x haircut, never the old hardcoded formula.
+        big = expected_edge_usd(delta=0.8, expected_move_frac=0.20, **base)
+        self.assertAlmostEqual(big, 0.30 * 1500 * 0.35)
+
+
+class DiscoveryFilter(unittest.TestCase):
+    def inst(self, name, base, right, dte_days, strike, quote="USDC", active=True):
+        return {"instrument_name": name, "base_currency": base,
+                "quote_currency": quote, "option_type": right,
+                "strike": strike, "is_active": active,
+                "expiration_timestamp": NOW * 1000 + dte_days * 86_400_000}
+
+    def test_filters_direction_dte_and_quote(self):
+        pool = [
+            self.inst("BTC_USDC-14D-50000-C", "BTC", "call", 14, 50_000),
+            self.inst("BTC_USDC-14D-50000-P", "BTC", "put", 14, 50_000),
+            self.inst("BTC_USDC-3D-50000-C", "BTC", "call", 3, 50_000),
+            self.inst("BTC_USDC-60D-50000-C", "BTC", "call", 60, 50_000),
+            self.inst("BTC-14D-50000-C", "BTC", "call", 14, 50_000, quote="BTC"),
+            self.inst("ETH_USDC-14D-1600-P", "ETH", "put", 14, 1600),
+            self.inst("ETH_USDC-14D-1600-C", "ETH", "call", 14, 1600),
+            self.inst("SOL_USDC-14D-100-C", "SOL", "call", 14, 100),
+        ]
+        out = filter_deribit_instruments(
+            pool, index_by_base={"BTC": 50_000, "ETH": 1600},
+            direction_by_base={"BTC": "bullish", "ETH": "bearish"},
+            cfg=CFG, now_ms=NOW * 1000)
+        self.assertEqual([i["instrument_name"] for i in out],
+                         ["BTC_USDC-14D-50000-C", "ETH_USDC-14D-1600-P"])
+        chop = filter_deribit_instruments(
+            pool, index_by_base={"BTC": 50_000, "ETH": 1600},
+            direction_by_base={"BTC": "chop", "ETH": "chop"},
+            cfg=CFG, now_ms=NOW * 1000)
+        self.assertEqual(chop, [])
+
+
+class EodAndOffHours(unittest.TestCase):
+    def test_daily_us_eod_flatten(self):
+        # Mon Dec 28: 15:44 ET no, 15:45 ET yes, 16:00 ET market closed.
+        self.assertFalse(us_eod_flatten_due(
+            CFG, datetime(2026, 12, 28, 20, 44, tzinfo=timezone.utc)))
+        self.assertTrue(us_eod_flatten_due(
+            CFG, datetime(2026, 12, 28, 20, 45, tzinfo=timezone.utc)))
+        self.assertFalse(us_eod_flatten_due(
+            CFG, datetime(2026, 12, 28, 21, 0, tzinfo=timezone.utc)))
+        # Thu Dec 31 same rule (no carry over holiday gap); Sat Jan 2 no.
+        self.assertTrue(us_eod_flatten_due(
+            CFG, datetime(2026, 12, 31, 20, 50, tzinfo=timezone.utc)))
+        self.assertFalse(us_eod_flatten_due(
+            CFG, datetime(2027, 1, 2, 20, 50, tzinfo=timezone.utc)))
+
+    def test_off_hours_day_risk_utc_fallback(self):
+        key, is_session = risk_day_key(datetime(2027, 1, 2, 3, 0, tzinfo=timezone.utc))
+        self.assertEqual((key, is_session), ("utc:2027-01-02", False))
+        key, is_session = risk_day_key(datetime(2026, 12, 28, 16, 0, tzinfo=timezone.utc))
+        self.assertEqual((key, is_session), ("2026-12-28", True))
+        day = DayRisk("utc:2027-01-02", 100_000)
+        self.assertEqual(day.update(CFG, 98_900), "flatten")  # rails run off-hours
+        self.assertTrue(day.halted)
+
+
+class Reconciliation(unittest.TestCase):
+    def test_count_order_fills(self):
+        orders = [
+            {"asset_class": "option", "status": "filled", "filled_qty": "1",
+             "symbol": "SPY270115C00600000", "client_order_id": "mf1.abcd1234.1"},
+            {"asset_class": "option", "status": "partially_filled",
+             "filled_qty": "0.5", "symbol": "BTC_USDC-29JAN27-60000-C",
+             "client_order_id": "mf1.abcd1234.2"},
+            {"asset_class": "option", "status": "accepted", "filled_qty": "0",
+             "symbol": "SPY270115C00600000", "client_order_id": "mf1.abcd1234.3"},
+            {"asset_class": "option", "status": "filled", "filled_qty": "1",
+             "symbol": "SPY270115C00600000", "client_order_id": "mf1:bindnonce"},
+            {"asset_class": "crypto", "status": "filled", "filled_qty": "1",
+             "symbol": "BTC-USD", "client_order_id": "mf1.abcd1234.4"},
+        ]
+        self.assertEqual(count_order_fills(orders), (2, 1))
+        self.assertTrue(is_us_occ_symbol("SPY270115C00600000"))
+        self.assertFalse(is_us_occ_symbol("BTC_USDC-29JAN27-60000-C"))
+
+    def test_position_cost_basis(self):
+        self.assertEqual(position_cost_basis_usd(
+            {"symbol": "SPY270115C00600000", "cost_basis": "1234.5",
+             "avg_cost": "12.0", "qty": "1"}), 1234.5)
+        self.assertEqual(position_cost_basis_usd(
+            {"symbol": "SPY270115C00600000", "avg_cost": "12.0", "qty": "1"}),
+            1200.0)  # x100 multiplier
+        self.assertEqual(position_cost_basis_usd(
+            {"symbol": "BTC_USDC-29JAN27-60000-C", "avg_cost": "500",
+             "qty": "0.5"}), 250.0)
+        self.assertIsNone(position_cost_basis_usd({"symbol": "X"}))
 
 
 if __name__ == "__main__":
