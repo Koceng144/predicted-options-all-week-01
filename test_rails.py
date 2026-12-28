@@ -5,6 +5,7 @@ import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from bot import filter_unverified_us, tp_cut_exit
 from rails import (Config, DayRisk, Quote, TagCounter, bs_price_delta,
                    cost_gate, count_order_fills, delta_in_band,
                    estimate_fee_usd, expected_edge_usd,
@@ -300,6 +301,83 @@ class Reconciliation(unittest.TestCase):
             {"symbol": "BTC_USDC-29JAN27-60000-C", "avg_cost": "500",
              "qty": "0.5"}), 250.0)
         self.assertIsNone(position_cost_basis_usd({"symbol": "X"}))
+
+
+class UnverifiedUsFilter(unittest.TestCase):
+    US_UNVERIFIED = {"venue": "us", "symbol": "SPY270115C00600000",
+                     "quote_verified": False, "reference_fresh": False}
+    US_STALE_REF = {"venue": "us", "symbol": "QQQ270115C00500000",
+                    "quote_verified": True, "reference_fresh": False}
+    US_VERIFIED = {"venue": "us", "symbol": "SPY270115C00600000",
+                   "quote_verified": True, "reference_fresh": True}
+    DERIBIT = {"venue": "deribit", "symbol": "BTC_USDC-29JAN27-60000-C"}
+
+    def test_unverified_us_does_not_block_deribit_live(self):
+        # Sorted order when us_fills == 0: unverified US first, Deribit
+        # behind it. Live without ALLOW_UNQUOTED_US the Deribit trade
+        # must still be eligible.
+        eligible, skipped = filter_unverified_us(
+            [self.US_UNVERIFIED, self.DERIBIT],
+            live=True, allow_unquoted_us=False)
+        self.assertEqual(eligible, [self.DERIBIT])
+        self.assertEqual(skipped, [self.US_UNVERIFIED])
+
+    def test_stale_reference_also_skipped(self):
+        eligible, skipped = filter_unverified_us(
+            [self.US_STALE_REF, self.DERIBIT],
+            live=True, allow_unquoted_us=False)
+        self.assertEqual(eligible, [self.DERIBIT])
+        self.assertEqual(skipped, [self.US_STALE_REF])
+
+    def test_verified_us_kept_live(self):
+        eligible, skipped = filter_unverified_us(
+            [self.US_VERIFIED, self.DERIBIT],
+            live=True, allow_unquoted_us=False)
+        self.assertEqual(eligible, [self.US_VERIFIED, self.DERIBIT])
+        self.assertEqual(skipped, [])
+
+    def test_allow_unquoted_keeps_unverified_us(self):
+        eligible, skipped = filter_unverified_us(
+            [self.US_UNVERIFIED, self.DERIBIT],
+            live=True, allow_unquoted_us=True)
+        self.assertEqual(eligible, [self.US_UNVERIFIED, self.DERIBIT])
+        self.assertEqual(skipped, [])
+
+    def test_dry_run_keeps_everything_for_preview(self):
+        eligible, skipped = filter_unverified_us(
+            [self.US_UNVERIFIED, self.DERIBIT],
+            live=False, allow_unquoted_us=False)
+        self.assertEqual(eligible, [self.US_UNVERIFIED, self.DERIBIT])
+        self.assertEqual(skipped, [])
+
+    def test_only_unverified_us_leaves_nothing_eligible(self):
+        eligible, skipped = filter_unverified_us(
+            [self.US_UNVERIFIED], live=True, allow_unquoted_us=False)
+        self.assertEqual(eligible, [])
+        self.assertEqual(skipped, [self.US_UNVERIFIED])
+
+
+class CutLossBypassesMinHold(unittest.TestCase):
+    def test_cut_loss_is_hard(self):
+        reason, hard = tp_cut_exit(CFG.cut_loss_frac, CFG)  # exactly -20%
+        self.assertIn("cut loss", reason)
+        self.assertTrue(hard)  # bypasses min_hold_min in the exit loop
+        reason, hard = tp_cut_exit(-0.45, CFG)
+        self.assertIn("cut loss", reason)
+        self.assertTrue(hard)
+
+    def test_take_profit_stays_soft(self):
+        reason, hard = tp_cut_exit(CFG.take_profit_frac, CFG)  # exactly +30%
+        self.assertIn("take profit", reason)
+        self.assertFalse(hard)  # min-hold still applies
+        reason, hard = tp_cut_exit(0.80, CFG)
+        self.assertIn("take profit", reason)
+        self.assertFalse(hard)
+
+    def test_between_thresholds_no_exit(self):
+        self.assertEqual(tp_cut_exit(0.0, CFG), (None, False))
+        self.assertEqual(tp_cut_exit(-0.19, CFG), (None, False))
+        self.assertEqual(tp_cut_exit(0.29, CFG), (None, False))
 
 
 if __name__ == "__main__":

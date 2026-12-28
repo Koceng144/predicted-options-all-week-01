@@ -38,8 +38,9 @@ Strategy (MPPM gamma=10 punishes variance, so small and steady beats big):
 - Timing: no new US entries in the first 15 min or last 30 min of a
   race NYSE session; US positions flattened before 15:45 ET EVERY
   session (never carried overnight / over the Dec 31 -> Jan 4 gap);
-  30-min minimum hold (except hard rails), 60-min cooldown after an
-  exit; flatten everything before the Jan 4 close.
+  30-min minimum hold (except hard rails and cut-loss, which exit
+  immediately), 60-min cooldown after an exit; flatten everything
+  before the Jan 4 close.
 - Reconciliation each cycle: entry cost basis from /v1/positions
   (cost_basis/avg_cost, not premium estimates), fills from the signed
   window gates (window_fills) and US fills / pending orders from
@@ -134,6 +135,40 @@ def http_json(url: str, api_key: str | None = None, payload: dict | None = None,
                 continue
             raise RuntimeError(f"network error {url}: {exc}") from exc
     raise RuntimeError(str(last))
+
+
+def filter_unverified_us(candidates: list[dict], *, live: bool,
+                         allow_unquoted_us: bool) -> tuple[list[dict], list[dict]]:
+    """Split candidates into (eligible, skipped_unverified_us).
+
+    Live, an unverified US candidate (missing a fresh quote or fresh
+    reference prices) is ineligible unless ALLOW_UNQUOTED_US=1 was set
+    explicitly. Skipping it — rather than aborting the cycle — lets a
+    valid Deribit candidate behind it in the sorted list still trade,
+    so a stale US feed cannot block Deribit for the whole NYSE session.
+    Dry-run keeps everything for preview."""
+    if not live or allow_unquoted_us:
+        return list(candidates), []
+    eligible, skipped = [], []
+    for c in candidates:
+        if c["venue"] == "us" and not (c.get("quote_verified")
+                                       and c.get("reference_fresh")):
+            skipped.append(c)
+        else:
+            eligible.append(c)
+    return eligible, skipped
+
+
+def tp_cut_exit(pnl_frac: float, cfg: Config) -> tuple[str | None, bool]:
+    """(reason, hard) for take-profit / cut-loss. Cut-loss is hard: it
+    bypasses min_hold_min so a sudden drop exits immediately instead of
+    bleeding for the rest of the minimum hold. Take-profit stays soft
+    so min-hold still guards against exiting on noise."""
+    if pnl_frac >= cfg.take_profit_frac:
+        return f"take profit {pnl_frac:+.0%}", False
+    if pnl_frac <= cfg.cut_loss_frac:
+        return f"cut loss {pnl_frac:+.0%}", True
+    return None, False
 
 
 class Bot:
@@ -496,7 +531,7 @@ class Bot:
             print(f"risk rail: {day.halt_reason}; flatten & halt bucket {key}")
 
         # Exits first: hard rails, flatten, TP/cut (min-hold respected
-        # unless a hard rail or race-end flatten applies).
+        # unless a hard rail, race-end flatten, or cut-loss applies).
         exited = False
         for p in positions:
             sym = p.get("symbol", "")
@@ -512,10 +547,7 @@ class Bot:
                 reason, hard = day.halt_reason, True
             elif entry.get("premium"):
                 pnl_frac = (mark_value - entry["premium"]) / entry["premium"]
-                if pnl_frac >= self.cfg.take_profit_frac:
-                    reason = f"take profit {pnl_frac:+.0%}"
-                elif pnl_frac <= self.cfg.cut_loss_frac:
-                    reason = f"cut loss {pnl_frac:+.0%}"
+                reason, hard = tp_cut_exit(pnl_frac, self.cfg)
             if reason and not hard and entry.get("opened_at"):
                 held = now - datetime.fromisoformat(entry["opened_at"])
                 if held < timedelta(minutes=self.cfg.min_hold_min):
@@ -585,18 +617,24 @@ class Bot:
         # Prefer a verified US fill until the NYSE-grid requirement is met.
         if self.state.get("us_fills", 0) == 0:
             candidates.sort(key=lambda c: (c["venue"] != "us", not c.get("quote_verified", True)))
+        # An unverified US candidate must not block Deribit: skip it and
+        # fall through to the next eligible candidate.
+        candidates, skipped_us = filter_unverified_us(
+            candidates, live=self.live,
+            allow_unquoted_us=os.environ.get("ALLOW_UNQUOTED_US") == "1")
+        for c in skipped_us:
+            print(f"US candidate {c['symbol']} quote/reference unverified "
+                  "or stale; skipping (set fresh US_QUOTES_JSON + "
+                  "REFERENCE_PRICES_TS or ALLOW_UNQUOTED_US=1)")
+            self.telemetry.log("unverified_us_skipped", symbol=c["symbol"])
         if not candidates:
+            if skipped_us:
+                self.telemetry.log("unverified_us_blocked",
+                                   symbol=skipped_us[0]["symbol"])
             print("no candidate passes delta/cost/premium gates this cycle")
             return
         pick = candidates[0]
         print(f"candidate: {pick}")
-        if (self.live and pick["venue"] == "us"
-                and not (pick.get("quote_verified") and pick.get("reference_fresh"))
-                and os.environ.get("ALLOW_UNQUOTED_US") != "1"):
-            print("US candidate quote/reference unverified or stale; set fresh "
-                  "US_QUOTES_JSON + REFERENCE_PRICES_TS or ALLOW_UNQUOTED_US=1")
-            self.telemetry.log("unverified_us_blocked", symbol=pick["symbol"])
-            return
         result = self.place(pick["symbol"], "buy", pick["qty"])
         if self.live and result.get("order", {}).get("status") in (
                 "filled", "partially_filled"):
