@@ -35,7 +35,7 @@ Strategy (MPPM gamma=10 punishes variance, so small and steady beats big):
   tiered profit lock (peak +0.4/+0.8/+1.5/+2.5% -> floor
   +0.2/+0.5/+1.0/+1.8%, flatten on give-back, Deribit premium
   de-risked x0.75/x0.5/x0.35 as tiers arm); stop opening below
-  $99,700 equity; TP +30%, cut -20%. Off-hours (Deribit
+  $98,500 equity; TP +30%, cut -20%. Off-hours (Deribit
   24/7) the bucket falls back to the UTC date, so rails still run.
 - Timing: no new US entries in the first 15 min or last 30 min of a
   race NYSE session; US positions flattened before 15:45 ET EVERY
@@ -88,7 +88,12 @@ API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/"
 DERIBIT = "https://www.deribit.com/api/v2/public"
 UA = "harbor-steady-options/3.0"
 TARGET_FILLS = 14  # pacing target (gate >=10, buffer for pending/rejected)
-EQUITY_FLOOR = 99_700.0
+# Lowered 99_700 -> 98_500 on 2026-12-30 (Rozak approved): the old floor
+# left room for exactly one cut-loss (~-$300 on $1,500 premium), after
+# which equity sat $31 below it with 0 positions and 2/10 gate fills --
+# idle forever, gate failure guaranteed. 98_500 gives ~3 more cuts of
+# headroom at the same $1,500 size; daily -1% hard stop still applies.
+EQUITY_FLOOR = 98_500.0
 RACE_END = datetime(2027, 1, 4, 21, 30, tzinfo=timezone.utc)
 FLATTEN_AT = datetime(2027, 1, 4, 20, 30, tzinfo=timezone.utc)
 STATE_PATH = Path(os.environ.get("BOT_STATE", "state.json"))

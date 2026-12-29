@@ -44,7 +44,7 @@ MPPM(gamma=10) punishes variance, so this bot trades small and steady:
   +1.5%/+2.5% locks a floor of +0.2%/+0.5%/+1.0%/+1.8% (flatten +
   halt on give-back to the floor, so a green split is never
   surrendered to red) and de-risks Deribit premium ×0.75/×0.5/×0.35
-  as tiers arm; stop opening below $99,700. US positions flattened before
+  as tiers arm; stop opening below $98,500. US positions flattened before
   15:45 ET every session — never carried overnight or over the
   Dec 31 → Jan 4 gap. No new US entries in the first 15 / last 30
   minutes; 30-min minimum hold, 60-min cooldown after exits.
